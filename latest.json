@@ -1,5 +1,5 @@
 {
-  "version": "6.2",
-  "notes": "Detecção de direitos autorais mais certeira: músicas de canais e selos liberados (como NCS) e vídeos Creative Commons agora aparecem como livres.",
-  "url": "https://github.com/DaviGerhardt/YT-Downloader/releases/download/v6.2/YT-Downloader.exe"
+  "version": "6.3",
+  "notes": "Agora dá para baixar sons do TikTok: cole o link de um som (tiktok.com/music/…) e o app baixa a música do vídeo original.",
+  "url": "https://github.com/DaviGerhardt/YT-Downloader/releases/download/v6.3/YT-Downloader.exe"
 }

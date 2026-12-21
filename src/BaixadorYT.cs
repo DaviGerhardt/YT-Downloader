@@ -2190,7 +2190,7 @@ internal sealed class DownloadJob
 
 internal sealed class DownloaderForm : Form
 {
-    internal const string AppVersion = "6.2";
+    internal const string AppVersion = "6.3";
     private readonly Label versionLabel = new Label();
     private readonly BrandMark brandMark = new BrandMark();
     private readonly SegmentedControl typeSwitch = new SegmentedControl();
@@ -2345,6 +2345,107 @@ internal sealed class DownloaderForm : Form
         info.EnvironmentVariables["PYTHONUTF8"] = "1";
         info.EnvironmentVariables["DENO_NO_UPDATE_CHECK"] = "1";
         info.EnvironmentVariables["DENO_NO_PROMPT"] = "1";
+    }
+
+    // ===================== Links de som do TikTok =====================
+    // Um link "tiktok.com/music/…" é a página de um som, não um vídeo (o yt-dlp não baixa essas páginas).
+    // O app descobre o vídeo original daquele som pela página pública de incorporação e baixa dele.
+    private static readonly object tiktokSoundLock = new object();
+    private static readonly Dictionary<string, string> tiktokSoundVideos = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> tiktokSoundLinks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private static readonly Regex TikTokSoundId = new Regex(@"/music/[^/?#]*?(\d{15,})", RegexOptions.Compiled);
+
+    private static bool IsTikTokHost(string link)
+    {
+        Uri uri;
+        if (!Uri.TryCreate(link, UriKind.Absolute, out uri)) return false;
+        string host = uri.Host.ToLowerInvariant();
+        return host == "tiktok.com" || host.EndsWith(".tiktok.com");
+    }
+
+    // Já resolvido antes? (não acessa a internet; serve para a tela e para montar o download)
+    private static string CachedTikTokSoundVideo(string link)
+    {
+        lock (tiktokSoundLock)
+        {
+            string video;
+            return tiktokSoundVideos.TryGetValue(link, out video) ? video : null;
+        }
+    }
+
+    private static bool IsTikTokSoundLink(string link)
+    {
+        lock (tiktokSoundLock) if (tiktokSoundLinks.Contains(link)) return true;
+        return IsTikTokHost(link) && TikTokSoundId.IsMatch(link);
+    }
+
+    // Devolve o link do vídeo original do som, ou null se o link não for de um som do TikTok.
+    // Também entende links curtos (vm.tiktok.com/…) que levam para um som.
+    private static string ResolveTikTokSound(string link)
+    {
+        if (!IsTikTokHost(link)) return null;
+        string cached = CachedTikTokSoundVideo(link);
+        if (cached != null) return cached;
+        try
+        {
+            string page = link;
+            Uri uri = new Uri(link);
+            string host = uri.Host.ToLowerInvariant();
+            bool shortLink = host.StartsWith("vm.") || host.StartsWith("vt.") || uri.AbsolutePath.StartsWith("/t/");
+            if (shortLink && !TikTokSoundId.IsMatch(link))
+            {
+                // Descobre para onde o link curto leva (só interessa se for um som).
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(link);
+                request.Method = "HEAD";
+                request.Timeout = 10000;
+                request.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36";
+                using (WebResponse response = request.GetResponse()) page = response.ResponseUri.ToString();
+            }
+            Match id = TikTokSoundId.Match(page);
+            if (!id.Success) return null;
+            lock (tiktokSoundLock) tiktokSoundLinks.Add(link);
+            string musicId = id.Groups[1].Value;
+            string html;
+            using (TimeoutWebClient client = new TimeoutWebClient())
+            {
+                client.Encoding = Encoding.UTF8;
+                client.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36");
+                html = client.DownloadString("https://www.tiktok.com/embed/music/" + musicId);
+            }
+            Dictionary<string, object> state = ExtractJsonAfterMarker(html, "__FRONTITY_CONNECT_STATE__") as Dictionary<string, object>;
+            object[] videos = null;
+            object node;
+            if (state != null && state.TryGetValue("source", out node) && node is Dictionary<string, object> &&
+                ((Dictionary<string, object>)node).TryGetValue("data", out node) && node is Dictionary<string, object> &&
+                ((Dictionary<string, object>)node).TryGetValue("/embed/music/" + musicId, out node) && node is Dictionary<string, object> &&
+                ((Dictionary<string, object>)node).TryGetValue("videoList", out node))
+                videos = node as object[];
+            if (videos == null || videos.Length == 0) return null;
+            // O vídeo original é publicado junto com o som: o número dele é o mais próximo (e menor) do número do som.
+            decimal music = Decimal.Parse(musicId, CultureInfo.InvariantCulture);
+            string bestId = null;
+            string bestAuthor = null;
+            decimal bestGap = Decimal.MaxValue;
+            string firstId = null;
+            string firstAuthor = null;
+            foreach (object item in videos)
+            {
+                Dictionary<string, object> video = item as Dictionary<string, object>;
+                if (video == null) continue;
+                string videoId = JsonString(video, "id");
+                string author = JsonString(video, "authorUniqueId");
+                decimal number;
+                if (videoId.Length == 0 || !Decimal.TryParse(videoId, NumberStyles.None, CultureInfo.InvariantCulture, out number)) continue;
+                if (firstId == null) { firstId = videoId; firstAuthor = author; }
+                if (number <= music && music - number < bestGap) { bestGap = music - number; bestId = videoId; bestAuthor = author; }
+            }
+            if (bestId == null) { bestId = firstId; bestAuthor = firstAuthor; }
+            if (bestId == null) return null;
+            string url = "https://www.tiktok.com/@" + (String.IsNullOrEmpty(bestAuthor) ? "_" : bestAuthor) + "/video/" + bestId;
+            lock (tiktokSoundLock) tiktokSoundVideos[link] = url;
+            return url;
+        }
+        catch { return null; }
     }
 
     // "Sign in to confirm you're not a bot": o YouTube desconfiou da internet de quem está baixando.
@@ -4091,7 +4192,7 @@ internal sealed class DownloaderForm : Form
         fetch.FileName = downloader;
         fetch.Arguments = "--no-playlist --no-warnings --quiet --no-progress --no-part --no-mtime --socket-timeout 15 --retries 2 " +
             "--concurrent-fragments 4 -f \"ba[abr<=96]/wa/ba/b\" " + YtDlpExtraArgs(youtubeFallbackActive && IsYouTubeHost(link)) +
-            "-o \"" + template + "\" " + Quote(link);
+            "-o \"" + template + "\" " + Quote(ResolveTikTokSound(link) ?? link);
         PrepareYtDlpEnvironment(fetch);
         fetch.WorkingDirectory = AppFolder;
         fetch.UseShellExecute = false;
@@ -5209,6 +5310,14 @@ internal sealed class DownloaderForm : Form
             result.Details = "Componente yt-dlp.exe não encontrado.";
             return result;
         }
+        // Link de som do TikTok: identifica pelo vídeo original do som.
+        string soundVideo = ResolveTikTokSound(url);
+        if (soundVideo == null && IsTikTokSoundLink(url))
+        {
+            result.Details = "Não foi possível encontrar o vídeo deste som no TikTok. Tente o link de um vídeo que use o som.";
+            return result;
+        }
+        string source = soundVideo ?? url;
         // A checagem de "Música" do YouTube roda ao mesmo tempo que o yt-dlp (antes era uma depois da outra).
         Task<MusicSectionInfo> musicCheck = IsYouTubeHost(url)
             ? Task.Factory.StartNew<MusicSectionInfo>(delegate { return DetectYoutubeMusicSection(url); })
@@ -5223,7 +5332,7 @@ internal sealed class DownloaderForm : Form
                 ProcessStartInfo info = new ProcessStartInfo();
                 info.FileName = downloader;
                 info.Arguments = "--dump-single-json --skip-download --no-playlist --no-warnings --socket-timeout 15 --retries 1 " +
-                    YtDlpExtraArgs(fallback) + Quote(url);
+                    YtDlpExtraArgs(fallback) + Quote(source);
                 info.WorkingDirectory = AppFolder;
                 info.UseShellExecute = false;
                 info.CreateNoWindow = true;
@@ -5277,6 +5386,13 @@ internal sealed class DownloaderForm : Form
                 // Pistas extras (lista de canais liberados, Creative Commons, créditos e gravadora) — só mudam o veredito, nada novo na tela.
                 result.HasMusicCredit = RefineCopyrightVerdict(result.HasMusicCredit, metadata, section);
                 result.Title = JsonString(metadata, "title");
+                if (soundVideo != null)
+                {
+                    // Som do TikTok: o título vira "Artista - nome do som" (o texto do vídeo costuma ser só hashtags).
+                    string artist = JsonString(metadata, "artist");
+                    string track = JsonString(metadata, "track");
+                    if (track.Length > 0) result.Title = artist.Length > 0 ? artist + " - " + track : track;
+                }
                 object durationValue;
                 double durationSeconds;
                 if (metadata.TryGetValue("duration", out durationValue) && durationValue != null &&
@@ -8158,9 +8274,12 @@ internal sealed class DownloaderForm : Form
     private string BuildDownloadArgs(DownloadJob job)
     {
         bool isTrimmed = job.TrimRange != null;
+        string soundVideo = CachedTikTokSoundVideo(job.Url);
+        if (soundVideo == null && IsTikTokSoundLink(job.Url)) soundVideo = ResolveTikTokSound(job.Url);
+        string titlePart = soundVideo != null ? "%(artist,uploader)s - %(track,title)s" : "%(title)s";
         string nameTemplate = isTrimmed
-            ? "%(title)s (trecho " + FormatTime(job.TrimRange[0]).Replace(':', '.') + " a " + FormatTime(job.TrimRange[1]).Replace(':', '.') + ").%(ext)s"
-            : "%(title)s.%(ext)s";
+            ? titlePart + " (trecho " + FormatTime(job.TrimRange[0]).Replace(':', '.') + " a " + FormatTime(job.TrimRange[1]).Replace(':', '.') + ").%(ext)s"
+            : titlePart + ".%(ext)s";
         string args = "--newline --no-colors --progress --force-overwrites --no-continue --progress-delta 0.3 --progress-template " +
             Quote("download:YT_PROGRESS|%(info.format_id)s|%(progress._percent_str)s|%(progress.speed)s|%(progress.eta)s") +
             " --print " + Quote("after_move:YT_SAVED:%(filepath)s") +
@@ -8198,7 +8317,7 @@ internal sealed class DownloaderForm : Form
         args += " " + YtDlpExtraArgs(job.UseFallback).TrimEnd();
         // Com a identificação guardada, o download começa direto (sem consultar o site de novo).
         if (!String.IsNullOrEmpty(job.InfoJson)) return args + " --load-info-json " + Quote(job.InfoJson);
-        return args + " " + Quote(job.Url);
+        return args + " " + Quote(soundVideo ?? job.Url);
     }
 
     private void StartJob(int index)
